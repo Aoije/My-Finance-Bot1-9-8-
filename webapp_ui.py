@@ -249,8 +249,8 @@ function progress(items, cur, empty) {
     box.append(el("div", { class: "row" },
       el("div", { class: "top" },
         el("span", { class: "name" }, it.name),
-        el("span", { class: "val" }, `${fmt(it.spent)} / ${fmt(it.limit)} ${cur} · ${pct.toFixed(0)}%` + (pct >= 100 && it.warn ? " · превышен" : ""))),
-      el("div", { class: "track" }, el("div", { class: "fill" + (pct >= 100 && it.warn ? " over" : ""), style: "width:" + Math.min(100, pct) + "%" }))));
+        el("span", { class: "val" }, `${fmt(it.spent)} / ${fmt(it.limit)} ${cur} · ${pct.toFixed(0)}%` + (it.warn && it.status ? " · " + it.status : ""))),
+      el("div", { class: "track" }, el("div", { class: "fill" + (it.warn && it.status === "превышен" ? " over" : ""), style: "width:" + Math.min(100, pct) + "%" }))));
   }
   return box;
 }
@@ -278,7 +278,7 @@ function render(d) {
     el("h2", {}, "Динамика расходов"), bars(d),
     el("h2", {}, "Когда ты тратишь"), heat(d),
     el("h2", {}, "Бюджеты на этот месяц"),
-    progress(d.budgets.map((b) => ({ name: b.category, spent: b.spent, limit: b.limit, warn: true })), d.currency, "Бюджеты не заданы."),
+    progress(d.budgets.map((b) => ({ name: b.category, spent: b.spent, limit: b.limit, status: b.status, warn: true })), d.currency, "Бюджеты не заданы."),
     el("h2", {}, "Цели накоплений"),
     progress(d.goals.map((g) => ({ name: g.title, spent: g.saved, limit: g.target, warn: false })), d.currency, "Целей пока нет."),
     el("h2", {}, "Последние операции"), recent(d));

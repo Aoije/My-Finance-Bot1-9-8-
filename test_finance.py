@@ -26,7 +26,7 @@ from urllib.parse import parse_qsl, urlencode
 from zoneinfo import ZoneInfo
 
 from finance_storage import DatabaseGate
-from finance_utils import (MAX_AMOUNT, decimal_amount, make_csv, make_xlsx,
+from finance_utils import (MAX_AMOUNT, budget_status, decimal_amount, make_csv, make_xlsx,
                            money, parse_amount, parse_money, scan_amount, openpyxl)
 
 
@@ -112,9 +112,13 @@ def load_logic(db_path):
     # Выполняем именно функции из рабочего файла, без декораторов Telegram.
     # При наличии зависимостей используем сам рабочий модуль и aiosqlite.
     try:
+        if os.getenv('FINANCE_TEST_BACKEND') == 'sqlite3':
+            raise ModuleNotFoundError(name='aiosqlite')
         import bot
     except ModuleNotFoundError as e:
         if e.name not in {'aiogram', 'aiosqlite', 'apscheduler', 'aiohttp', 'matplotlib'}:
+            raise
+        if os.getenv('FINANCE_TEST_BACKEND') == 'aiosqlite':
             raise
     else:
         bot.DB_PATH = db_path
@@ -123,12 +127,16 @@ def load_logic(db_path):
         return bot.__dict__
     names = {'fetchall', 'fetchone', 'execute', 'write_transaction', 'add_column_if_missing',
              'init_db', 'backup_db', 'parse_tz', 'get_tz', 'get_currency', 'utc_str', 'add_tx', 'get_balance',
-             'sum_kind', 'apply_recurring', 'change_currency_data', 'change_saving', 'verify_init_data'}
+             'sum_kind', 'month_start', 'day_start', 'shift_month', 'local_dt', 'compute_period',
+             'collect_data', 'budget_alert', 'apply_recurring', 'change_currency_data', 'change_saving', 'verify_init_data'}
     tree = ast.parse(Path(__file__).with_name('bot.py').read_text(encoding='utf-8'))
     nodes = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
             node.decorator_list = []
+            nodes.append(node)
+        elif isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in
+                {'MONTHS', 'MONTHS_SHORT', 'WEEKDAYS'} for t in node.targets):
             nodes.append(node)
     env = dict(globals(), db=None, db_gate=DatabaseGate(), DB_PATH=db_path, UTC=timezone.utc,
                aiosqlite=SimpleNamespace(connect=connect), Message=FakeMessage, FSMContext=FakeState,
@@ -150,6 +158,14 @@ class MoneyTests(unittest.TestCase):
             self.assertIsNone(parse_amount(value), value)
         self.assertIsNone(scan_amount(['9'*350, 'кофе']))
         self.assertIsNone(parse_money('-100'))
+
+    def test_strict_max(self):
+        self.assertEqual(decimal_amount(MAX_AMOUNT), MAX_AMOUNT)
+        self.assertIsNone(parse_amount(MAX_AMOUNT + Decimal('0.001')))
+        self.assertEqual(decimal_amount(MAX_AMOUNT - Decimal('0.001')), MAX_AMOUNT)
+        self.assertEqual(parse_amount('0.005'), 0.01)
+        self.assertIsNone(parse_amount('0.004'))
+        self.assertEqual(parse_amount('0.01'), 0.01)
 
     def test_csv_formula(self):
         rows = [('01.01.2026', 'Расход', 12.34, '=1+2', ' @SUM(A1)')]
@@ -235,6 +251,69 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         await e['change_currency_data'](1,2)
         self.assertEqual(await e['fetchone']('SELECT amount FROM transactions'), (200.0,))
         self.assertEqual(await e['fetchone']('SELECT amount FROM budgets'), (0.02,))
+
+    async def test_six_operations(self):
+        e = self.e
+        gid = await e['execute']("INSERT INTO savings(user_id,title,target,saved) VALUES(1,'Цель',10000,0)")
+        for kind, amount, cat, expected in [('income',20000,'Зарплата',20000),('expense',1200,'Продукты',18800),('expense',500,'Транспорт',18300),('expense',300,'Кофе',18000)]:
+            await e['add_tx'](1,kind,amount,cat)
+            free = (await e['get_balance'](1))[3]
+            self.assertEqual(free,expected)
+            print(f"CONTROL {cat}: {free:.2f}")
+        for mode, amount, expected, saved in [('add','3000',15000,3000),('take','500',15500,2500)]:
+            msg = FakeMessage(1,amount)
+            await e['change_saving'](msg,FakeState({'goal_id':gid,'mode':mode}))
+            free = (await e['get_balance'](1))[3]
+            self.assertEqual(free,expected)
+            self.assertEqual(await e['fetchone']('SELECT saved FROM savings'),(saved,))
+            print(f"CONTROL {mode}: {free:.2f}; saved={saved:.2f}; {msg.answers[-1]}")
+        self.assertEqual(await e['fetchone']('SELECT COUNT(*) FROM transactions'),(6,))
+        data = await e['collect_data'](1,'month')
+        self.assertEqual((data['income'], data['expense'], data['free'], data['saved_total']),
+                         (20000,2000,15500,2500))
+        self.assertEqual(data['goals'][0]['saved'],2500)
+        self.assertEqual(len(data['tx']),6)
+        print("MINI APP DATA: income=20000; expense=2000; free=15500; saved=2500; history=6")
+
+    async def test_currency_savings_rounding(self):
+        e = self.e
+        await e['add_tx'](1,'income',90,'Зарплата')
+        gid = await e['execute']("INSERT INTO savings(user_id,title,target,saved) VALUES(1,'Цель',90,0)")
+        for _ in range(2):
+            await e['change_saving'](FakeMessage(1,'1.40'),FakeState({'goal_id':gid,'mode':'add'}))
+        await e['change_currency_data'](1,Decimal(1)/Decimal(90))
+        self.assertEqual(await e['fetchall']("SELECT amount FROM transactions WHERE kind='saving' ORDER BY id"),[(0.02,),(0.02,)])
+        self.assertEqual(await e['fetchone']('SELECT saved FROM savings'),(0.04,))
+        self.assertEqual(await e['get_balance'](1),(1.0,0.0,0.04,0.96))
+        print("CURRENCY: 0.02 + 0.02 = 0.04; free=0.96")
+
+    async def test_legacy_conversion_blocked(self):
+        e = self.e
+        await e['add_tx'](1,'income',90,'Зарплата')
+        gid = await e['execute']("INSERT INTO savings(user_id,title,target,saved) VALUES(1,'Цель',90,2)")
+        await e['add_tx'](1,'saving',1,'old',goal_id=gid)
+        with self.assertRaises(ValueError):
+            await e['change_currency_data'](1,2)
+        self.assertEqual(await e['fetchone']('SELECT target,saved FROM savings'),(90.0,2.0))
+        await e['execute']("UPDATE savings SET saved=1")
+        await e['add_tx'](1,'saving',1,'unlinked')
+        with self.assertRaises(ValueError):
+            await e['change_currency_data'](1,2)
+        self.assertEqual(await e['get_balance'](1),(90.0,0.0,2.0,88.0))
+
+    async def test_budget_boundaries(self):
+        e = self.e
+        await e['execute']("INSERT INTO budgets(user_id,category,amount) VALUES(1,'Еда',5000)")
+        for delta, total, status in [(4000,4000,'порог 80%'),(1000,5000,'достигнут'),(0.01,5000.01,'превышен')]:
+            await e['add_tx'](1,'expense',delta,'Еда')
+            msg = await e['budget_alert'](1,'Еда')
+            self.assertIn(status,msg)
+            self.assertEqual(budget_status(total,5000),status)
+            data = await e['collect_data'](1,'month')
+            self.assertEqual(data['budgets'][0]['status'],status)
+            self.assertEqual(data['budgets'][0]['spent'],total)
+            print(f"BUDGET {total}: {msg.strip()}")
+            print(f"MINI APP DATA budget: {data['budgets'][0]}")
 
     async def test_backup(self):
         e = self.e

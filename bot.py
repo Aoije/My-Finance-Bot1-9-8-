@@ -14,7 +14,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from finance_utils import (money, parse_amount, scan_amount, parse_money, decimal_amount,
-                           MAX_AMOUNT, make_csv, make_xlsx, openpyxl)
+                           MAX_AMOUNT, budget_status, make_csv, make_xlsx, openpyxl)
 from finance_storage import DatabaseGate
 from webapp_ui import WEBAPP_HTML
 from pathlib import Path
@@ -1156,18 +1156,15 @@ async def budget_alert(user_id, category):
     tz = await get_tz(user_id)
     start = month_start(datetime.now(tz))
     spent = await sum_kind(user_id, "expense", start, shift_month(start, 1), category)
-    pct = spent / limit * 100 if limit else 0
-    if pct >= 100:
-        return (
-            f"\n\n🚨 Лимит бюджета «{category}» превышен: "
-            f"{money(spent, cur)} из {money(limit, cur)}"
-        )
-    if pct >= 80:
-        return (
-            f"\n\n⚠️ Потрачено {pct:.0f}% бюджета «{category}»: "
-            f"{money(spent, cur)} из {money(limit, cur)}"
-        )
-    return ""
+    status = budget_status(spent, limit)
+    if not status:
+        return ""
+    detail = f"{money(spent, cur)} из {money(limit, cur)}"
+    if status == "превышен":
+        return f"\n\n🚨 Лимит бюджета «{category}» превышен: {detail}"
+    if status == "достигнут":
+        return f"\n\n🎯 Лимит бюджета «{category}» достигнут: {detail}"
+    return f"\n\n⚠️ Достигнут порог 80% бюджета «{category}»: {detail}"
 
 
 async def saved_report(user_id, kind, amount, category, note):
@@ -1832,6 +1829,7 @@ async def collect_data(user_id, period, custom=None):
         spent = await sum_kind(user_id, "expense", mstart, mend, category)
         budgets.append({
             "category": category, "limit": round(limit, 2), "spent": round(spent, 2),
+            "status": budget_status(spent, limit),
         })
 
     goals = [
@@ -2330,7 +2328,8 @@ async def render_budgets(user_id):
     for bid, category, limit in rows:
         spent = await sum_kind(user_id, "expense", start, end, category)
         pct = spent / limit * 100 if limit else 0
-        remaining = limit - spent
+        remaining = round(limit - spent, 2)
+        status = budget_status(spent, limit)
         tail = (
             f"Осталось: {money(remaining, cur)}"
             if remaining >= 0 else f"Превышение: {money(-remaining, cur)}"
@@ -2338,6 +2337,7 @@ async def render_budgets(user_id):
         lines.append(
             f"📌 {category}\n{progress_bar(pct)} {pct:.0f}%\n"
             f"Потрачено {money(spent, cur)} из {money(limit, cur)}\n{tail}\n"
+            + (f"Статус: {status}\n" if status else "")
         )
         keyboard.append([btn(f"🗑 {category[:30]}", Bud(act="del", id=bid))])
     keyboard.append([btn("➕ Добавить / изменить", Bud(act="add"))])
@@ -2832,30 +2832,36 @@ async def change_currency_data(user_id, factor):
             raise ValueError("После пересчёта некоторые суммы слишком велики или округляются до нуля.")
         return float(new)
 
+    if not Decimal(str(factor)).is_finite() or Decimal(str(factor)) <= 0:
+        raise ValueError("Некорректный курс.")
     async with write_transaction():
-        # Запоминаем цели, у которых журнал пополнений согласован с накопленной суммой.
-        old_goals = await fetchall(
-            "SELECT s.id, s.saved, COALESCE(SUM(t.amount), 0) FROM savings s "
-            "LEFT JOIN transactions t ON t.goal_id = s.id AND t.user_id = s.user_id AND t.kind = 'saving' "
-            "WHERE s.user_id = ? GROUP BY s.id", (user_id,)
-        )
+        # Не угадываем принадлежность старых операций и не списываем деньги.
+        # При расхождении требуется ручная сверка истории на копии базы.
+        orphan = await fetchone(
+            "SELECT t.id FROM transactions t LEFT JOIN savings s "
+            "ON s.id=t.goal_id AND s.user_id=t.user_id "
+            "WHERE t.user_id=? AND t.kind='saving' AND s.id IS NULL LIMIT 1", (user_id,))
+        goals = await fetchall("SELECT id, target, saved FROM savings WHERE user_id=?", (user_id,))
+        if orphan:
+            raise ValueError("Есть несвязанные операции накопления. Сначала сверка истории на копии базы.")
+        async def goal_total(goal_id):
+            rows = await fetchall(
+                "SELECT amount FROM transactions WHERE goal_id=? AND user_id=? AND kind='saving'",
+                (goal_id, user_id))
+            return sum((Decimal(str(row[0])).quantize(Decimal('0.01')) for row in rows), Decimal(0))
+        for goal_id, _, saved in goals:
+            if await goal_total(goal_id) != Decimal(str(saved)).quantize(Decimal('0.01')):
+                raise ValueError("Остаток цели расходится с историей. Сначала сверка на копии базы.")
         for table in ("transactions", "budgets", "recurring"):
             for row_id, amount in await fetchall(f"SELECT id, amount FROM {table} WHERE user_id = ?", (user_id,)):
                 await execute(f"UPDATE {table} SET amount = ? WHERE id = ? AND user_id = ?",
                               (scaled(amount), row_id, user_id))
-        for goal_id, target, saved in await fetchall("SELECT id, target, saved FROM savings WHERE user_id = ?", (user_id,)):
-            await execute("UPDATE savings SET target = ?, saved = ? WHERE id = ? AND user_id = ?",
-                          (scaled(target), scaled(saved), goal_id, user_id))
-        # Сумма округлённых отдельных операций может отличаться на копейку.
-        for goal_id, saved, old_total in old_goals:
-            if abs(saved - old_total) < 0.005:
-                total = (await fetchone(
-                    "SELECT ROUND(COALESCE(SUM(amount), 0), 2) FROM transactions "
-                    "WHERE goal_id = ? AND user_id = ? AND kind = 'saving'", (goal_id, user_id)
-                ))[0]
-                if total < 0 or total > float(MAX_AMOUNT):
-                    raise ValueError("Пересчёт нарушает баланс цели накопления.")
-                await execute("UPDATE savings SET saved = ? WHERE id = ? AND user_id = ?", (total, goal_id, user_id))
+        for goal_id, target, _ in goals:
+            total = await goal_total(goal_id)
+            if total < 0 or total > MAX_AMOUNT:
+                raise ValueError("Пересчёт нарушает баланс цели накопления.")
+            await execute("UPDATE savings SET target=?, saved=? WHERE id=? AND user_id=?",
+                          (scaled(target), float(total), goal_id, user_id))
 
 @router.callback_query(Cfg.filter())
 async def settings_callback(cb: CallbackQuery, callback_data: Cfg, state: FSMContext):

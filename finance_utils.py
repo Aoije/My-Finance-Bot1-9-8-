@@ -37,6 +37,21 @@ def parse_amount(value):
     return float(d) if d is not None and d > 0 else None
 
 
+def budget_status(spent, limit):
+    """Compare rounded money, not a rounded display percentage."""
+    s = Decimal(str(spent)).quantize(CENT, rounding=ROUND_HALF_UP)
+    l = Decimal(str(limit)).quantize(CENT, rounding=ROUND_HALF_UP)
+    if l <= 0:
+        return ""
+    if s > l:
+        return "превышен"
+    if s == l:
+        return "достигнут"
+    if s * 5 >= l * 4:
+        return "порог 80%"
+    return ""
+
+
 def scan_amount(tokens):
     for i, token in enumerate(tokens):
         m = AMOUNT_RE.fullmatch(token)

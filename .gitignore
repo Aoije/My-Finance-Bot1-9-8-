@@ -17,3 +17,7 @@ venv/
 *.log
 ngrok.yml
 ngrok.yaml
+
+
+backups_test/
+deps/
