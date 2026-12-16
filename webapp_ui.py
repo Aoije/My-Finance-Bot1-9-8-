@@ -120,7 +120,7 @@ const svg = (tag, attrs = {}, text) => {
   if (text != null) e.textContent = text;
   return e;
 };
-const fmt = (n) => Number(n).toLocaleString("ru-RU", { maximumFractionDigits: 0 });
+const fmt = (n) => Number(n).toLocaleString("ru-RU", { maximumFractionDigits: 2 });
 const money = (n, cur) => fmt(n) + " " + cur;
 
 let period = "month";
