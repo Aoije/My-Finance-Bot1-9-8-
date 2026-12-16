@@ -17,7 +17,7 @@ idna==3.22
 kiwisolver==1.5.1
 magic-filter==1.0.12
 matplotlib==3.11.2
-multidict==7.2.1
+multidict==7.3.0
 numpy==2.5.5
 openpyxl==3.1.5
 packaging==26.4
@@ -25,7 +25,7 @@ pillow==13.0.0
 propcache==0.5.4
 pydantic==2.14.4
 pydantic-core==2.50.5
-pyparsing==3.3.3
+pyparsing==3.3.4
 python-dateutil==4.0.0
 python-dotenv==1.2.4
 typing-extensions==4.16.0
