@@ -1,5 +1,5 @@
 """Локальные тесты критической логики без Telegram API и без рабочего токена.
-При отсутствии aiogram/aiosqlite тестируем точные функции из bot.py с SQLite-адаптером.
+Для адаптера задайте FINANCE_TEST_BACKEND=sqlite3. По умолчанию нужен aiosqlite.
 Запуск: python -m unittest -v test_finance
 """
 import ast
@@ -109,18 +109,11 @@ class FakeState:
 
 
 def load_logic(db_path):
-    # Выполняем именно функции из рабочего файла, без декораторов Telegram.
-    # При наличии зависимостей используем сам рабочий модуль и aiosqlite.
-    try:
-        if os.getenv('FINANCE_TEST_BACKEND') == 'sqlite3':
-            raise ModuleNotFoundError(name='aiosqlite')
+    backend = os.getenv('FINANCE_TEST_BACKEND', 'aiosqlite')
+    if backend not in ('sqlite3', 'aiosqlite'):
+        raise ValueError(f'Unknown FINANCE_TEST_BACKEND: {backend}')
+    if backend == 'aiosqlite':
         import bot
-    except ModuleNotFoundError as e:
-        if e.name not in {'aiogram', 'aiosqlite', 'apscheduler', 'aiohttp', 'matplotlib'}:
-            raise
-        if os.getenv('FINANCE_TEST_BACKEND') == 'aiosqlite':
-            raise
-    else:
         bot.DB_PATH = db_path
         bot.BACKUP_DIR = Path(db_path).parent / "backups"
         bot.db_gate = DatabaseGate()
@@ -204,6 +197,13 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.e = load_logic(str(Path(self.temp.name) / 'test.db'))
         await self.e['init_db']()
+        db = self.e['db']
+        if os.getenv('FINANCE_TEST_BACKEND') == 'sqlite3':
+            self.assertIsInstance(db, SQLiteAdapter)
+        else:
+            import aiosqlite
+            self.assertIsInstance(db, aiosqlite.Connection)
+        print('DB:', type(db).__module__, type(db).__name__, sqlite3.sqlite_version)
         await self.e['execute']("INSERT INTO user_settings(user_id,currency,timezone) VALUES (1,'₽','UTC+00:00')")
 
     async def asyncTearDown(self):
