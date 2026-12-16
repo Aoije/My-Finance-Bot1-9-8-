@@ -1925,7 +1925,7 @@ def _style_bars(ax):
     ax.tick_params(length=0, colors=C_HINT)
 
 
-def _progress_rows(fig, y, rows, cur):
+def _progress_rows(fig, y, rows, cur, *, budget=False):
     """Рисует строки с полосками прогресса. rows: (название, потрачено, лимит)."""
     from matplotlib.patches import Rectangle
 
@@ -1933,7 +1933,8 @@ def _progress_rows(fig, y, rows, cur):
         if y < 0.06:
             break
         pct = value / limit * 100 if limit else 0
-        over = pct >= 100
+        status = budget_status(value, limit) if budget else ""
+        over = status == "превышен"
         fig.text(0.08, y, plain(name)[:26], fontsize=9, color=C_INK, va="center")
         fig.add_artist(Rectangle(
             (0.33, y - 0.007), 0.30, 0.014, transform=fig.transFigure,
@@ -1944,9 +1945,9 @@ def _progress_rows(fig, y, rows, cur):
             transform=fig.transFigure,
             facecolor=C_RED if over else C_BLUE, edgecolor="none",
         ))
-        tail = f"{fmt_int(value)} / {fmt_int(limit)} {cur} · {pct:.0f}%"
-        if over:
-            tail += " · превышен"
+        tail = f"{value:.2f} / {limit:.2f} {cur} · {pct:.0f}%"
+        if status:
+            tail += " · " + status
         fig.text(0.65, y, tail, fontsize=8.5, color=C_INK, va="center")
         y -= 0.03
     return y
@@ -2046,7 +2047,7 @@ def build_pdf(data):
         y = _progress_rows(
             fig, y,
             [(b["category"], b["spent"], b["limit"]) for b in data["budgets"][:9]],
-            cur,
+            cur, budget=True,
         )
     else:
         fig.text(0.08, y, "Бюджеты не заданы", fontsize=9, color=C_HINT)
